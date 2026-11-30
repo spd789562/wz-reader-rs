@@ -2,7 +2,10 @@ use crate::{
     property::WzStringMeta,
     reader,
     util::{
-        offset::{calc_pkg2_64_v1_length, calc_pkg2_64_v2_length, WzOffsetMeta, WzOffsetVersion},
+        offset::{
+            calc_pkg2_64_v1_length, calc_pkg2_64_v2_length, calc_pkg2_64_v3_length,
+            decrypt_pkg2_64_v3_node_type, WzOffsetMeta, WzOffsetVersion,
+        },
         profile::{Pkg2EntryNamePosition, WzProfile},
         version::PKGVersion,
     },
@@ -238,56 +241,91 @@ impl WzDirectory {
         &self,
         reader: &WzSliceReader,
     ) -> Result<Vec<WzDirectoryEntry>, Error> {
-        let _encrypted_entry_count = reader.read_wz_int64()?;
-
-        let all_names_use_v2 = self.profile.all_names_use_pkg2_v2();
-        let encrypt_entry_data = self.profile.encrypts_entry_data();
-        let name_position = self.profile.entry_name_position();
-
-        let mut wz_dir_entries: Vec<WzDirectoryEntry> = vec![];
-        let mut current_total_size = 0;
+        let encrypted_entry_count = reader.read_wz_int64()?;
 
         /* pkg2_v64 entry structure:
          * - encrypted_entry_count: i64
          * - WzDirectoryEntry[]
          * - encrypted_offset(u32)[]
-         *
-         * Entry count is encrypted and not needed for parsing; keep reading until
-         * the remaining payload (entry sizes + offset slots) fills the block.
          */
-        loop {
-            let entry = WzDirectoryEntry::read_pkg2_64_entry(
-                reader,
-                wz_dir_entries.is_empty() || all_names_use_v2,
-                encrypt_entry_data,
-                name_position,
+        let mut wz_dir_entries: Vec<WzDirectoryEntry> = vec![];
+
+        // experimental using parsed entry count on kmst1208
+        if self.profile.uses_entry_count() {
+            let entry_count = self.profile.offset_version.get_entry_count_calculator()(
+                &reader.header,
                 self.hash,
-                self.profile.offset_version,
+                encrypted_entry_count,
             )?;
 
-            /* 4 for the encrypted_offset */
-            current_total_size += entry.size + 4;
+            /* every entry takes at least a type, checksum, name length, size and offset */
+            const MIN_ENTRY_SIZE: usize = 1 + 1 + 2 + 1 + 4;
+            let remaining = reader.get_size().saturating_sub(reader.pos.get());
+            if entry_count.saturating_mul(MIN_ENTRY_SIZE) > remaining {
+                return Err(Error::InvalidEntryCount);
+            }
 
-            match entry.dir_type {
-                // im using the UnknownType to indicate the end of the entries
-                WzDirectoryType::UnknownType => {
-                    break;
-                }
-                WzDirectoryType::NewUnknownType(dir_byte) => {
-                    return Err(Error::UnknownWzDirectoryType(dir_byte, reader.pos.get()));
-                }
-                _ => {
-                    wz_dir_entries.push(entry);
+            wz_dir_entries.reserve(entry_count);
+            for _ in 0..entry_count {
+                let entry =
+                    WzDirectoryEntry::read_pkg2_64_entry(reader, true, &self.profile, self.hash)?;
+                match entry.dir_type {
+                    WzDirectoryType::UnknownType => return Err(Error::InvalidWzVersion),
+                    WzDirectoryType::NewUnknownType(dir_byte) => {
+                        return Err(Error::UnknownWzDirectoryType(dir_byte, reader.pos.get()));
+                    }
+                    _ => wz_dir_entries.push(entry),
                 }
             }
-            if reader.pos.get() + current_total_size >= self.block_size {
-                break;
+        } else {
+            let all_names_use_v2 = self.profile.all_names_use_pkg2_v2();
+            let mut current_total_size = 0;
+
+            loop {
+                let entry = WzDirectoryEntry::read_pkg2_64_entry(
+                    reader,
+                    wz_dir_entries.is_empty() || all_names_use_v2,
+                    &self.profile,
+                    self.hash,
+                )?;
+
+                /* 4 for the encrypted_offset */
+                current_total_size += entry.size + 4;
+
+                match entry.dir_type {
+                    // im using the UnknownType to indicate the end of the entries
+                    WzDirectoryType::UnknownType => {
+                        break;
+                    }
+                    WzDirectoryType::NewUnknownType(dir_byte) => {
+                        return Err(Error::UnknownWzDirectoryType(dir_byte, reader.pos.get()));
+                    }
+                    _ => {
+                        wz_dir_entries.push(entry);
+                    }
+                }
+                if reader.pos.get() + current_total_size >= self.block_size {
+                    break;
+                }
             }
         }
 
-        for entry in wz_dir_entries.iter_mut() {
-            entry.calculation_offset = reader.pos.get();
-            entry.encrypted_offset = reader.read_u32()?;
+        let entry_len = wz_dir_entries.len();
+        let mut offset_slots: Vec<(usize, u32)> = Vec::with_capacity(entry_len);
+        for _ in 0..entry_len {
+            offset_slots.push((reader.pos.get(), reader.read_u32()?));
+        }
+
+        let reverse_offsets = self.profile.reverses_offset_order();
+        for (i, entry) in wz_dir_entries.iter_mut().enumerate() {
+            let source_index = if reverse_offsets {
+                entry_len - 1 - i
+            } else {
+                i
+            };
+            let (calculation_offset, encrypted_offset) = offset_slots[source_index];
+            entry.calculation_offset = calculation_offset;
+            entry.encrypted_offset = encrypted_offset;
         }
 
         Ok(wz_dir_entries)
@@ -445,13 +483,20 @@ impl WzDirectoryEntry {
     pub fn read_pkg2_64_entry(
         reader: &WzSliceReader,
         use_pkg2_dir_read: bool,
-        encrypt_entry_data: bool,
-        name_position: Pkg2EntryNamePosition,
+        profile: &WzProfile,
         hash: u64,
-        offset_version: WzOffsetVersion,
     ) -> Result<Self, Error> {
+        let name_position = profile.entry_name_position();
+        let offset_version = profile.offset_version;
+
+        let type_pos = reader.pos.get() as u32;
+        let mut type_byte = reader.read_u8()?;
+        if profile.encrypts_node_type() {
+            type_byte = decrypt_pkg2_64_v3_node_type(&reader.header, hash, type_pos, type_byte);
+        }
+
         let mut entry = WzDirectoryEntry {
-            dir_type: reader.read_u8()?.into(),
+            dir_type: type_byte.into(),
             ..Default::default()
         };
 
@@ -466,15 +511,25 @@ impl WzDirectoryEntry {
             entry.name = Self::read_pkg2_64_name(reader, use_pkg2_dir_read)?;
         }
 
-        let size_pos = reader.pos.get() as u32;
-        let mut size = reader.read_wz_int()?;
-        let checksum_pos = reader.pos.get() as u32;
-        let mut checksum = reader.read_wz_int()?;
+        let (mut size, size_pos, mut checksum, checksum_pos);
+        if name_position == Pkg2EntryNamePosition::BetweenChecksumAndSize {
+            checksum_pos = reader.pos.get() as u32;
+            checksum = reader.read_wz_int()?;
+            entry.name = Self::read_pkg2_64_name(reader, use_pkg2_dir_read)?;
+            size_pos = reader.pos.get() as u32;
+            size = reader.read_wz_int()?;
+        } else {
+            size_pos = reader.pos.get() as u32;
+            size = reader.read_wz_int()?;
+            checksum_pos = reader.pos.get() as u32;
+            checksum = reader.read_wz_int()?;
+        }
 
-        if encrypt_entry_data {
+        if profile.encrypts_entry_data() {
             let decrypt = match offset_version {
                 WzOffsetVersion::Pkg2_64V1 => calc_pkg2_64_v1_length,
                 WzOffsetVersion::Pkg2_64V2 => calc_pkg2_64_v2_length,
+                WzOffsetVersion::Pkg2_64V3 => calc_pkg2_64_v3_length,
                 _ => return Err(Error::InvalidWzVersion),
             };
             size = decrypt(&reader.header, hash, size_pos, size);

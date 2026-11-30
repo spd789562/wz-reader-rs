@@ -25,7 +25,7 @@ pub trait Decryptor: std::fmt::Debug + Send + Sync {
     fn ensure_key_size(&mut self, size: usize) -> Result<(), String>;
     fn get_enc_type(&self) -> DecrypterType;
 
-    /// Optional hash material for dynamic PKG2 keys (KMST1199/1202/1204/1205).
+    /// Optional hash material for dynamic PKG2 keys (KMST1199/1202/1204/1205/1206/1208).
     fn set_key_material(&mut self, _hash1: u64, _hash_version: u64, enc_type: DecrypterType);
     /// Recompute a position-dependent PKG2 string key.
     fn apply_file_position(&mut self, _file_position: u64);
@@ -42,6 +42,7 @@ pub enum DecrypterType {
     KMST1204,
     KMST1205,
     KMST1206,
+    KMST1208,
     Custom,
     #[default]
     Unknown,
@@ -56,6 +57,7 @@ impl DecrypterType {
                 | DecrypterType::KMST1204
                 | DecrypterType::KMST1205
                 | DecrypterType::KMST1206
+                | DecrypterType::KMST1208
         )
     }
 }
@@ -223,7 +225,8 @@ impl StringDecryptor {
             | DecrypterType::KMST1202
             | DecrypterType::KMST1204
             | DecrypterType::KMST1205
-            | DecrypterType::KMST1206 => {
+            | DecrypterType::KMST1206
+            | DecrypterType::KMST1208 => {
                 Arc::new(RwLock::new(Pkg2Decryptor::default())) as SharedWzStringDecryptor
             }
             _ => Arc::clone(&self.general) as SharedWzStringDecryptor,

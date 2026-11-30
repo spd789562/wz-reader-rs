@@ -1,4 +1,9 @@
-use crate::{directory, reader::Error, util::version::pkg2_kmst1205, WzHeader};
+use crate::{
+    directory,
+    reader::Error,
+    util::version::{pkg2_kmst1205, pkg2_kmst1208},
+    WzHeader,
+};
 
 type Result<T> = std::result::Result<T, Error>;
 type EntryCountResult<T> = std::result::Result<T, directory::Error>;
@@ -14,6 +19,7 @@ pub enum WzOffsetVersion {
     Pkg2V3,
     Pkg2_64V1,
     Pkg2_64V2,
+    Pkg2_64V3,
 }
 
 impl WzOffsetVersion {
@@ -25,12 +31,14 @@ impl WzOffsetVersion {
             WzOffsetVersion::Pkg2V3 => read_wz_offset_pkg2_v3,
             WzOffsetVersion::Pkg2_64V1 => read_wz_offset_pkg2_64_v1,
             WzOffsetVersion::Pkg2_64V2 => read_wz_offset_pkg2_64_v2,
+            WzOffsetVersion::Pkg2_64V3 => read_wz_offset_pkg2_64_v3,
         }
     }
     pub fn get_entry_count_calculator(&self) -> EntryCountCalculator {
         match self {
             WzOffsetVersion::Pkg2_64V1 => decrypt_pkg2_entry_count_64_v1,
             WzOffsetVersion::Pkg2_64V2 => decrypt_pkg2_entry_count_64_v2,
+            WzOffsetVersion::Pkg2_64V3 => decrypt_pkg2_entry_count_64_v3,
             _ => decrypt_pkg2_entry_count_ident,
         }
     }
@@ -243,6 +251,73 @@ pub fn decrypt_pkg2_entry_count_64_v2(
         ^ pkg2_kmst1205::compute_directory_count_key(header.hash1, hash))
         >> 16;
     if dir_count > i32::MAX as u64 {
+        return Err(directory::Error::InvalidEntryCount);
+    }
+    Ok(dir_count as usize)
+}
+
+#[inline]
+fn pkg2_64_v3_relative_pos(header: &WzHeader, file_pos: u32) -> i32 {
+    file_pos.wrapping_sub(header.fstart as u32) as i32
+}
+
+#[inline]
+pub fn calc_pkg2_64_v3_length(
+    header: &WzHeader,
+    hash: u64,
+    file_pos: u32,
+    encrypted_value: i32,
+) -> i32 {
+    let shared_hash = pkg2_kmst1208::compute_shared_hash(header.hash1, hash);
+    encrypted_value
+        ^ pkg2_kmst1208::compute_entry_field_key(
+            hash,
+            header.hash1,
+            shared_hash,
+            pkg2_64_v3_relative_pos(header, file_pos),
+        ) as i32
+}
+
+#[inline]
+pub fn decrypt_pkg2_64_v3_node_type(
+    header: &WzHeader,
+    hash: u64,
+    file_pos: u32,
+    encrypted_node_type: u8,
+) -> u8 {
+    let shared_hash = pkg2_kmst1208::compute_shared_hash(header.hash1, hash);
+    pkg2_kmst1208::decrypt_node_type(
+        hash,
+        header.hash1,
+        shared_hash,
+        pkg2_64_v3_relative_pos(header, file_pos),
+        encrypted_node_type,
+    )
+}
+
+#[inline]
+pub fn read_wz_offset_pkg2_64_v3(header: &WzHeader, meta: &WzOffsetMeta) -> Result<usize> {
+    let shared_hash = pkg2_kmst1208::compute_shared_hash(header.hash1, meta.hash);
+    Ok(pkg2_kmst1208::compute_image_offset(
+        header.fstart as u32,
+        meta.hash,
+        header.hash1,
+        shared_hash,
+        pkg2_64_v3_relative_pos(header, meta.offset as u32),
+        meta.encrypted_offset,
+    ) as usize)
+}
+
+#[inline]
+pub fn decrypt_pkg2_entry_count_64_v3(
+    header: &WzHeader,
+    hash: u64,
+    encrypted_entry_count: i64,
+) -> EntryCountResult<usize> {
+    let key = pkg2_kmst1208::compute_directory_count_key(hash, header.hash1);
+    // the reference implementation keeps only the low 32 bits of the shifted value
+    let dir_count = ((key ^ encrypted_entry_count as u64) >> 20) as u32;
+    if dir_count > i32::MAX as u32 {
         return Err(directory::Error::InvalidEntryCount);
     }
     Ok(dir_count as usize)

@@ -1,7 +1,9 @@
 use crate::{
     header::WzHeader,
     util::{offset::WzOffsetVersion, string_decryptor::DecrypterType, version::PKGVersion},
-    version::pkg2::{Pkg2VersionGen, Pkg2VersionGenV6, Pkg2VersionGenV7, Pkg2VersionGenV8},
+    version::pkg2::{
+        Pkg2VersionGen, Pkg2VersionGenV6, Pkg2VersionGenV7, Pkg2VersionGenV8, Pkg2VersionGenV9,
+    },
 };
 use std::sync::{LazyLock, RwLock};
 
@@ -9,6 +11,7 @@ use std::sync::{LazyLock, RwLock};
 pub enum WzProfileVersion {
     #[default]
     Pkg1,
+    Pkg2V1208,
     Pkg2V1206,
     Pkg2V1205,
     Pkg2V1204,
@@ -26,6 +29,8 @@ pub enum Pkg2EntryNamePosition {
     #[default]
     BeforeData,
     AfterData,
+    /// KMST1208: `type, checksum, name, size`
+    BetweenChecksumAndSize,
 }
 
 impl std::fmt::Display for WzProfileVersion {
@@ -61,6 +66,7 @@ impl WzProfile {
                 | WzProfileVersion::Pkg2V1204
                 | WzProfileVersion::Pkg2V1205
                 | WzProfileVersion::Pkg2V1206
+                | WzProfileVersion::Pkg2V1208
         )
     }
 
@@ -68,7 +74,10 @@ impl WzProfile {
     pub fn encrypts_entry_data(&self) -> bool {
         matches!(
             self.name,
-            WzProfileVersion::Pkg2V1204 | WzProfileVersion::Pkg2V1205 | WzProfileVersion::Pkg2V1206
+            WzProfileVersion::Pkg2V1204
+                | WzProfileVersion::Pkg2V1205
+                | WzProfileVersion::Pkg2V1206
+                | WzProfileVersion::Pkg2V1208
         )
     }
 
@@ -76,23 +85,38 @@ impl WzProfile {
     pub fn all_names_use_pkg2_v2(&self) -> bool {
         matches!(
             self.name,
-            WzProfileVersion::Pkg2V1204 | WzProfileVersion::Pkg2V1205 | WzProfileVersion::Pkg2V1206
+            WzProfileVersion::Pkg2V1204
+                | WzProfileVersion::Pkg2V1205
+                | WzProfileVersion::Pkg2V1206
+                | WzProfileVersion::Pkg2V1208
         )
     }
 
     pub fn entry_name_position(&self) -> Pkg2EntryNamePosition {
-        if matches!(
-            self.name,
-            WzProfileVersion::Pkg2V1205 | WzProfileVersion::Pkg2V1206
-        ) {
-            Pkg2EntryNamePosition::AfterData
-        } else {
-            Pkg2EntryNamePosition::BeforeData
+        match self.name {
+            WzProfileVersion::Pkg2V1208 => Pkg2EntryNamePosition::BetweenChecksumAndSize,
+            WzProfileVersion::Pkg2V1205 | WzProfileVersion::Pkg2V1206 => {
+                Pkg2EntryNamePosition::AfterData
+            }
+            _ => Pkg2EntryNamePosition::BeforeData,
         }
+    }
+
+    pub fn encrypts_node_type(&self) -> bool {
+        matches!(self.name, WzProfileVersion::Pkg2V1208)
+    }
+
+    pub fn uses_entry_count(&self) -> bool {
+        matches!(self.name, WzProfileVersion::Pkg2V1208)
+    }
+
+    pub fn reverses_offset_order(&self) -> bool {
+        matches!(self.name, WzProfileVersion::Pkg2V1208)
     }
 
     pub fn matches_header(&self, header: &WzHeader) -> bool {
         match self.name {
+            WzProfileVersion::Pkg2V1208 => header.is_pkg2_1208(),
             WzProfileVersion::Pkg2V1206 => header.is_pkg2_1206(),
             WzProfileVersion::Pkg2V1205 => header.is_pkg2_1205(),
             WzProfileVersion::Pkg2V1204 => header.is_pkg2_1204(),
@@ -101,6 +125,7 @@ impl WzProfile {
                     && !header.is_pkg2_1204()
                     && !header.is_pkg2_1205()
                     && !header.is_pkg2_1206()
+                    && !header.is_pkg2_1208()
             }
             _ => header.ident == PKGVersion::V2 && !header.is_pkg2_64(),
         }
@@ -122,6 +147,12 @@ impl WzProfile {
 
 pub fn get_all_pkg2_profiles() -> Vec<WzProfile> {
     vec![
+        WzProfile {
+            name: WzProfileVersion::Pkg2V1208,
+            decryptor_type: DecrypterType::KMST1208,
+            version_gen: Pkg2VersionGen::V9,
+            offset_version: WzOffsetVersion::Pkg2_64V3,
+        },
         WzProfile {
             name: WzProfileVersion::Pkg2V1206,
             decryptor_type: DecrypterType::KMST1206,
@@ -204,6 +235,7 @@ impl Pkg2Profile {
             Pkg2VersionGen::V6 => Pkg2VersionGenV6::verify_hash(hash1, hash2, self.hash),
             Pkg2VersionGen::V7 => Pkg2VersionGenV7::verify_hash(hash1, hash2, self.hash),
             Pkg2VersionGen::V8 => Pkg2VersionGenV8::verify_hash(hash1, hash2, self.hash),
+            Pkg2VersionGen::V9 => Pkg2VersionGenV9::verify_hash(hash1, hash2, self.hash),
             _ => self
                 .profile
                 .version_gen

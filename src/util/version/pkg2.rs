@@ -1,5 +1,5 @@
 use crate::util::string_decryptor::pkg2_decryptor::mix_kmst1199;
-use crate::util::version::{pkg2_kmst1205, pkg2_kmst1206};
+use crate::util::version::{pkg2_kmst1205, pkg2_kmst1206, pkg2_kmst1208};
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -25,6 +25,7 @@ pub enum Pkg2VersionGen {
     V6, // 64-bit hash
     V7, // KMST1205 64-bit hash
     V8, // KMST1206 HMAC-derived 64-bit hash
+    V9, // KMST1208 HMAC-derived 64-bit hash
     #[default]
     Unknown,
 }
@@ -32,7 +33,7 @@ impl Pkg2VersionGen {
     pub fn is_u64_hash(&self) -> bool {
         matches!(
             self,
-            Pkg2VersionGen::V6 | Pkg2VersionGen::V7 | Pkg2VersionGen::V8
+            Pkg2VersionGen::V6 | Pkg2VersionGen::V7 | Pkg2VersionGen::V8 | Pkg2VersionGen::V9
         )
     }
 
@@ -54,6 +55,7 @@ impl Pkg2VersionGen {
             Pkg2VersionGen::V6 => Box::new(Pkg2VersionGenV6::new(hash1, hash2)),
             Pkg2VersionGen::V7 => Box::new(Pkg2VersionGenV7::new(hash1, hash2)),
             Pkg2VersionGen::V8 => Box::new(Pkg2VersionGenV8::new(hash1, hash2)),
+            Pkg2VersionGen::V9 => Box::new(Pkg2VersionGenV9::new(hash1, hash2)),
             _ => unreachable!(),
         }
     }
@@ -368,6 +370,41 @@ impl VersionGenerator<u64> for Pkg2VersionGenV8 {
     }
 }
 
+pub struct Pkg2VersionGenV9 {
+    hash1: u64,
+    hash2: u64,
+}
+
+impl Pkg2VersionGenV9 {
+    pub fn new(hash1: u64, hash2: u64) -> Self {
+        Self { hash1, hash2 }
+    }
+
+    #[inline]
+    pub fn verify_hash(hash1: u64, hash2: u64, target_hash: u64) -> bool {
+        target_hash == pkg2_kmst1208::kmst1208_hash_version()
+            && pkg2_kmst1208::compute_hash2(hash1, target_hash) == hash2
+    }
+
+    fn calc_hash(&self) -> Vec<u64> {
+        let hash_version = pkg2_kmst1208::kmst1208_hash_version();
+        Self::verify_hash(self.hash1, self.hash2, hash_version)
+            .then_some(hash_version)
+            .into_iter()
+            .collect()
+    }
+}
+
+impl VersionGenerator<u64> for Pkg2VersionGenV9 {
+    fn get_iter(self: Box<Self>) -> Box<dyn Iterator<Item = u64>> {
+        Box::new(self.calc_hash().into_iter())
+    }
+
+    fn get_verifier(&self) -> Box<dyn Fn(u64, u64, u64) -> bool> {
+        Box::new(Self::verify_hash)
+    }
+}
+
 #[derive(Debug)]
 pub struct HashGenInfo<'a, F: Fn(u32, u32, u32) -> bool> {
     hash1: u32,
@@ -629,6 +666,28 @@ mod tests {
             Pkg2VersionGenV8::new(hash1, hash2).calc_hash(),
             vec![hash_version]
         );
+    }
+
+    #[test]
+    fn test_pkg2_version_gen_v9() {
+        let hash1 = 0x0123_4567_89AB_CDEF;
+        let hash_version = pkg2_kmst1208::kmst1208_hash_version();
+        let hash2 = pkg2_kmst1208::compute_hash2(hash1, hash_version);
+        assert_eq!(
+            Pkg2VersionGenV9::new(hash1, hash2).calc_hash(),
+            vec![hash_version]
+        );
+        assert!(Pkg2VersionGenV9::new(hash1, hash2 ^ 1)
+            .calc_hash()
+            .is_empty());
+        // a KMST1206 hash pair must not be accepted
+        let hash_version_1206 =
+            pkg2_kmst1206::compute_pkg2_hash_version_1206(pkg2_kmst1206::KMST1206_VERSION_STRING);
+        assert!(!Pkg2VersionGenV9::verify_hash(
+            hash1,
+            pkg2_kmst1205::compute_hash2(hash1, hash_version_1206),
+            hash_version_1206
+        ));
     }
 
     #[test]

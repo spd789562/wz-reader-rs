@@ -1,5 +1,5 @@
 use super::reader::Error;
-use crate::util::version::PKGVersion;
+use crate::util::version::{pkg2_kmst1208, PKGVersion};
 use scroll::{ctx, Endian, Error as ScrollError, Pread, LE};
 
 type Result<T> = std::result::Result<T, Error>;
@@ -71,6 +71,11 @@ impl WzHeader {
         self.is_pkg2_64() && self.fstart == U64_HEADER_LEN_V3
     }
 
+    #[inline]
+    pub fn is_pkg2_1208(&self) -> bool {
+        self.is_pkg2_64() && self.fstart == U64_HEADER_LEN_V5
+    }
+
     /// KMST1206 uses a 353-byte random header with position-masked fields.
     #[inline]
     pub fn is_pkg2_1206(&self) -> bool {
@@ -131,6 +136,21 @@ impl WzHeader {
         header.ident = Self::get_ident(buf)?;
 
         if header.ident == PKGVersion::Unknown {
+            if let Ok(result) = WzHeader::read_pkg2_random_header_from_buf(
+                buf,
+                U64_HEADER_LEN_V5,
+                read_kmst1208_random_header,
+                WzHeaderFlag::PKG2_RANDOM_HEADER64,
+            ) {
+                // the 1208 header carries a verifiable hash pair, use it to rule out other formats
+                if pkg2_kmst1208::compute_hash2(
+                    result.0.hash1,
+                    pkg2_kmst1208::kmst1208_hash_version(),
+                ) == result.0.hash2
+                {
+                    return Ok(result);
+                }
+            }
             if let Ok(result) = WzHeader::read_pkg2_random_header_from_buf(
                 buf,
                 U64_HEADER_LEN_V4,
@@ -235,6 +255,7 @@ const U64_HEADER_LEN: usize = 150;
 const U64_HEADER_LEN_V2: usize = 200;
 const U64_HEADER_LEN_V3: usize = 163;
 const U64_HEADER_LEN_V4: usize = 353;
+const U64_HEADER_LEN_V5: usize = pkg2_kmst1208::KMST1208_HEADER_SIZE;
 
 type ReadHeaderDataFn = fn(&[u8]) -> (u64, u64, u64);
 
@@ -299,6 +320,30 @@ fn read_kmst1206_random_header(buf: &[u8]) -> (u64, u64, u64) {
     )
 }
 
+#[inline]
+fn read_kmst1208_random_header(buf: &[u8]) -> (u64, u64, u64) {
+    const HASH1_OFFSETS: [usize; 8] = [0xA1, 0xBF, 0x6C, 0x150, 0x82, 0x62, 0x135, 0x10];
+    const HASH2_OFFSETS: [usize; 8] = [0x10D, 0xBE, 0xE3, 0x78, 0x85, 0x35, 0x158, 0x81];
+    const FSIZE_OFFSETS: [usize; 4] = [0xC3, 0x104, 0x121, 0xFD];
+
+    fn gather<const N: usize>(buf: &[u8], offsets: [usize; N]) -> [u8; N] {
+        std::array::from_fn(|i| buf[offsets[i]] ^ field_mask_kmst1208(offsets[i]))
+    }
+
+    (
+        u64::from_le_bytes(gather(buf, HASH1_OFFSETS)),
+        u64::from_le_bytes(gather(buf, HASH2_OFFSETS)),
+        u32::from_le_bytes(gather(buf, FSIZE_OFFSETS)) as u64,
+    )
+}
+
+#[inline(always)]
+fn field_mask_kmst1208(offset: usize) -> u8 {
+    let offset = offset as i32;
+    (0x61_i32.wrapping_mul(offset >> 2) ^ 0xF0_i32.wrapping_sub(0x0B_i32.wrapping_mul(offset)))
+        as u8
+}
+
 #[inline(always)]
 fn field_mask(offset: usize) -> u8 {
     (0x5A_i32.wrapping_sub(0x65_i32.wrapping_mul(offset as i32))) as u8
@@ -307,6 +352,42 @@ fn field_mask(offset: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_kmst1208_masked_random_header() {
+        const HASH1: u64 = 0x0123_4567_89AB_CDEF;
+        const HASH1_OFFSETS: [usize; 8] = [0xA1, 0xBF, 0x6C, 0x150, 0x82, 0x62, 0x135, 0x10];
+        const HASH2_OFFSETS: [usize; 8] = [0x10D, 0xBE, 0xE3, 0x78, 0x85, 0x35, 0x158, 0x81];
+        const FSIZE_OFFSETS: [usize; 4] = [0xC3, 0x104, 0x121, 0xFD];
+
+        let hash2 = pkg2_kmst1208::compute_hash2(HASH1, pkg2_kmst1208::kmst1208_hash_version());
+        let data_size = 17u32;
+        let build = |hash2: u64| {
+            let mut buf = vec![0; U64_HEADER_LEN_V5 + data_size as usize];
+            let mut scatter = |bytes: &[u8], offsets: &[usize]| {
+                for (&byte, &offset) in bytes.iter().zip(offsets) {
+                    buf[offset] = byte ^ field_mask_kmst1208(offset);
+                }
+            };
+            scatter(&HASH1.to_le_bytes(), &HASH1_OFFSETS);
+            scatter(&hash2.to_le_bytes(), &HASH2_OFFSETS);
+            scatter(&data_size.to_le_bytes(), &FSIZE_OFFSETS);
+            buf
+        };
+
+        let (header, consumed) = WzHeader::read_from_buf(&build(hash2)).unwrap();
+        assert_eq!(consumed, U64_HEADER_LEN_V5);
+        assert!(header.is_pkg2_1208());
+        assert!(!header.is_pkg2_1206());
+        assert_eq!(header.hash1, HASH1);
+        assert_eq!(header.hash2, hash2);
+        assert_eq!(header.fsize, u64::from(data_size));
+
+        // an unverifiable hash pair must not be accepted as a 1208 header
+        assert!(WzHeader::read_from_buf(&build(hash2 ^ 1))
+            .map(|(header, _)| !header.is_pkg2_1208())
+            .unwrap_or(true));
+    }
 
     #[test]
     fn reads_kmst1206_masked_random_header() {

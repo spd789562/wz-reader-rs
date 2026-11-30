@@ -1,6 +1,6 @@
 use super::Decryptor;
 use crate::util::string_decryptor::DecrypterType;
-use crate::util::version::pkg2_kmst1205;
+use crate::util::version::{pkg2_kmst1205, pkg2_kmst1208};
 
 #[derive(Debug, Clone, Copy)]
 enum Pkg2Keys {
@@ -39,6 +39,8 @@ pub struct Pkg2Decryptor {
     /// KMST1204/1205/1206: position-dependent key material
     hash1: u64,
     hash_version: u64,
+    shared_hash: u64,
+    name_key: u64,
 }
 
 impl Default for Pkg2Decryptor {
@@ -49,6 +51,8 @@ impl Default for Pkg2Decryptor {
             keys: Pkg2Keys::default(),
             hash1: 0,
             hash_version: 0,
+            shared_hash: 0,
+            name_key: 0,
         }
     }
 }
@@ -76,7 +80,10 @@ impl Decryptor for Pkg2Decryptor {
         self.enc_type = enc_type;
         if !matches!(
             enc_type,
-            DecrypterType::KMST1204 | DecrypterType::KMST1205 | DecrypterType::KMST1206
+            DecrypterType::KMST1204
+                | DecrypterType::KMST1205
+                | DecrypterType::KMST1206
+                | DecrypterType::KMST1208
         ) {
             self.calculate_keys(key);
         }
@@ -86,9 +93,15 @@ impl Decryptor for Pkg2Decryptor {
         self.enc_type = enc_type;
         self.hash1 = hash1;
         self.hash_version = hash_version;
+        if enc_type == DecrypterType::KMST1208 {
+            self.shared_hash = pkg2_kmst1208::compute_shared_hash(hash1, hash_version);
+        }
         if matches!(
             enc_type,
-            DecrypterType::KMST1204 | DecrypterType::KMST1205 | DecrypterType::KMST1206
+            DecrypterType::KMST1204
+                | DecrypterType::KMST1205
+                | DecrypterType::KMST1206
+                | DecrypterType::KMST1208
         ) {
             self.apply_file_position(0);
         } else if enc_type == DecrypterType::KMST1202 {
@@ -122,6 +135,13 @@ impl Decryptor for Pkg2Decryptor {
                 );
                 self.keys = Pkg2Keys::from_kmst1206(self.iv);
             }
+            DecrypterType::KMST1208 => {
+                self.name_key = pkg2_kmst1208::compute_dir_entry_name_key(
+                    self.shared_hash,
+                    file_position as u32,
+                );
+                self.iv = self.name_key;
+            }
             _ => {}
         }
     }
@@ -147,6 +167,10 @@ impl Decryptor for Pkg2Decryptor {
     }
 
     fn decrypt_slice(&self, data: &mut [u8]) {
+        if self.enc_type == DecrypterType::KMST1208 {
+            pkg2_kmst1208::decrypt_dir_entry_name(data, self.name_key);
+            return;
+        }
         xor_with_keys(data, self.keys.as_slice());
     }
 
@@ -161,6 +185,13 @@ impl Decryptor for Pkg2Decryptor {
             DecrypterType::KMST1206 => Pkg2Keys::from_kmst1206(
                 pkg2_kmst1205::compute_dir_entry_name_key(self.hash1, self.hash_version, offset),
             ),
+            DecrypterType::KMST1208 => {
+                pkg2_kmst1208::decrypt_dir_entry_name(
+                    data,
+                    pkg2_kmst1208::compute_dir_entry_name_key(self.shared_hash, offset as u32),
+                );
+                return;
+            }
             _ => self.keys,
         };
         xor_with_keys(data, keys.as_slice());
