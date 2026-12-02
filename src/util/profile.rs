@@ -27,9 +27,11 @@ pub enum WzProfileVersion {
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub enum Pkg2EntryNamePosition {
     #[default]
+    // type -> name -> size -> checksum
     BeforeData,
+    // type -> size -> checksum -> name
     AfterData,
-    /// KMST1208: `type, checksum, name, size`
+    // type -> checksum -> name -> size
     BetweenChecksumAndSize,
 }
 
